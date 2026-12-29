@@ -25,7 +25,7 @@ from ..models import (
     Movement,
     User,
 )
-from ..scope import resolve_target_center, scope_query_by_center, visible_center_ids
+from ..scope import resolve_target_center, scope_query_by_center, scope_query_by_tenant, visible_center_ids
 from ..services.expiry import expiry_status, item_expiry_info, today
 from ..services.inventory import correct_stock, record_movement, resolve_or_create_item, void_movement
 from ..services.semantic import get_index
@@ -389,27 +389,33 @@ def list_categories(db: Session = Depends(get_db), _user: User = Depends(get_cur
 
 
 # --- flexible schema -----------------------------------------------------
+def _table_records(db: Session, table: CustomTable):
+    return db.query(CustomRecord).filter(
+        CustomRecord.table_id == table.id, CustomRecord.tenant_id == table.tenant_id
+    )
+
+
 @router.get("/schema/fields")
-def list_fields(db: Session = Depends(get_db), _user: User = Depends(get_current_user)):
-    return {"fields": [f.public() for f in db.query(CustomField).all()]}
+def list_fields(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    fields = scope_query_by_tenant(db.query(CustomField), CustomField, user).all()
+    return {"fields": [f.public() for f in fields]}
 
 
 @router.get("/schema/tables")
-def list_tables(db: Session = Depends(get_db), _user: User = Depends(get_current_user)):
-    tables = db.query(CustomTable).all()
+def list_tables(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    tables = scope_query_by_tenant(db.query(CustomTable), CustomTable, user).all()
     out = []
     for t in tables:
-        records = db.query(CustomRecord).filter(CustomRecord.table_id == t.id).count()
-        out.append({**t.public(), "record_count": records})
+        out.append({**t.public(), "record_count": _table_records(db, t).count()})
     return {"tables": out}
 
 
 @router.get("/schema/tables/{name}/records")
-def list_records(name: str, db: Session = Depends(get_db), _user: User = Depends(get_current_user)):
-    t = db.query(CustomTable).filter(CustomTable.name == name).first()
+def list_records(name: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    t = scope_query_by_tenant(db.query(CustomTable), CustomTable, user).filter(CustomTable.name == name).first()
     if not t:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Table not found.")
-    recs = db.query(CustomRecord).filter(CustomRecord.table_id == t.id).order_by(CustomRecord.created_at.desc()).all()
+    recs = _table_records(db, t).order_by(CustomRecord.created_at.desc()).all()
     return {"table": t.public(), "records": [r.public() for r in recs]}
 
 

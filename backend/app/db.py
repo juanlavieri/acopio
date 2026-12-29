@@ -39,7 +39,7 @@ def init_db() -> None:
     from . import models  # noqa: F401  (register mappers)
 
     Base.metadata.create_all(bind=engine)
-    _apply_additive_migrations()
+    added_columns = _apply_additive_migrations()
 
     from .auth import hash_password  # lazy import avoids circular import
     from .models import Category, Center, Region, Tenant, User
@@ -93,18 +93,22 @@ def init_db() -> None:
                 ))
                 db.commit()
 
-        _backfill_tenancy(db)
+        _backfill_tenancy(db, added_columns)
 
 
-def _backfill_tenancy(db) -> None:
-    """Assign legacy regions/users (created before multi-tenancy) to a tenant."""
-    from .models import Region, Tenant, User
+def _backfill_tenancy(db, added_columns: set[str] | frozenset[str] = frozenset()) -> None:
+    """Assign legacy regions/users (created before multi-tenancy) and custom
+    fields/tables/records (created before they were tenant-scoped) to a tenant."""
+    from .models import CustomField, CustomRecord, CustomTable, Region, Tenant, User
 
     legacy_regions = db.query(Region).filter(Region.tenant_id.is_(None)).all()
     legacy_users = db.query(User).filter(
         User.tenant_id.is_(None), User.role != "super_admin"
     ).all()
-    if not legacy_regions and not legacy_users:
+    # Only right after the column is added: later null-tenant rows belong to
+    # the super admin and must not be handed to an organization.
+    legacy_schema = any(f"{t}.tenant_id" in added_columns for t in _CUSTOM_SCHEMA_TABLES)
+    if not legacy_regions and not legacy_users and not legacy_schema:
         return
 
     tenant = db.query(Tenant).order_by(Tenant.created_at).first()
@@ -117,6 +121,11 @@ def _backfill_tenancy(db) -> None:
         r.tenant_id = tenant.id
     for u in legacy_users:
         u.tenant_id = tenant.id
+    if legacy_schema:
+        for model in (CustomField, CustomTable, CustomRecord):
+            db.query(model).filter(model.tenant_id.is_(None)).update(
+                {model.tenant_id: tenant.id}, synchronize_session=False
+            )
     db.commit()
 
 
@@ -137,10 +146,15 @@ _ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
     "uploads": {"mode": "VARCHAR", "content_hash": "VARCHAR", "center_id": "VARCHAR", "plan": "JSON"},
     "batches": {"movement_id": "VARCHAR"},
     "tenants": {"openai_api_key": "VARCHAR", "use_platform_key": "BOOLEAN"},
+    "custom_fields": {"tenant_id": "VARCHAR"},
+    "custom_tables": {"tenant_id": "VARCHAR"},
+    "custom_records": {"tenant_id": "VARCHAR"},
 }
 
+_CUSTOM_SCHEMA_TABLES = ("custom_fields", "custom_tables", "custom_records")
 
-def _apply_additive_migrations() -> None:
+
+def _apply_additive_migrations() -> set[str]:
     from sqlalchemy import inspect, text
 
     inspector = inspect(engine)
@@ -159,6 +173,21 @@ def _apply_additive_migrations() -> None:
         # existing organizations to keep using the platform key.
         if "tenants.use_platform_key" in added:
             conn.execute(text("UPDATE tenants SET use_platform_key = 1"))
+        # Custom names/keys become unique per tenant instead of globally.
+        # SQLite cannot drop the old inline constraints, so there a name stays
+        # unique across tenants (the agent reports it as already taken).
+        if "custom_tables.tenant_id" in added:
+            if not _is_sqlite:
+                conn.execute(text("ALTER TABLE custom_tables DROP CONSTRAINT IF EXISTS custom_tables_name_key"))
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_customtable_tenant_name ON custom_tables (tenant_id, name)"))
+        if "custom_fields.tenant_id" in added:
+            if not _is_sqlite:
+                conn.execute(text("ALTER TABLE custom_fields DROP CONSTRAINT IF EXISTS uq_customfield_entity_key"))
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_customfield_tenant_entity_key "
+                "ON custom_fields (tenant_id, entity, key)"))
+    return added
 
 
 DEFAULT_CATEGORIES: list[tuple[str, str, str]] = [

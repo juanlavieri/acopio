@@ -85,6 +85,16 @@ def scope_query_by_center(query, model, center_ids: set[str] | None):
     return query.filter(model.center_id.in_(center_ids))
 
 
+def scope_query_by_tenant(query, model, user: User):
+    """Filter a query of a model that has ``tenant_id`` to the user's tenant.
+    The super admin sees every tenant."""
+    if user.role == SUPER_ADMIN:
+        return query
+    if not user.tenant_id:
+        return query.filter(false())
+    return query.filter(model.tenant_id == user.tenant_id)
+
+
 def user_in_scope(db: Session, actor: User, target: User) -> bool:
     if actor.role == SUPER_ADMIN:
         return True

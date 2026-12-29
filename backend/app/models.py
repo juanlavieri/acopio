@@ -356,9 +356,12 @@ class CustomField(Base):
     """
 
     __tablename__ = "custom_fields"
-    __table_args__ = (UniqueConstraint("entity", "key", name="uq_customfield_entity_key"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "entity", "key", name="uq_customfield_tenant_entity_key"),
+    )
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: _uuid("fld"))
+    tenant_id: Mapped[str | None] = mapped_column(ForeignKey("tenants.id"), nullable=True, index=True)
     entity: Mapped[str] = mapped_column(String, default="item")  # item | movement
     key: Mapped[str] = mapped_column(String, nullable=False)
     label: Mapped[str] = mapped_column(String, nullable=False)
@@ -374,9 +377,11 @@ class CustomTable(Base):
     """A lightweight, agent/volunteer-created table (schema as JSON)."""
 
     __tablename__ = "custom_tables"
+    __table_args__ = (UniqueConstraint("tenant_id", "name", name="uq_customtable_tenant_name"),)
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: _uuid("tbl"))
-    name: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    tenant_id: Mapped[str | None] = mapped_column(ForeignKey("tenants.id"), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String, nullable=False)
     label: Mapped[str] = mapped_column(String, default="")
     schema: Mapped[list] = mapped_column(JSON, default=list)  # [{key,label,type}]
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
@@ -471,6 +476,7 @@ class CustomRecord(Base):
     __tablename__ = "custom_records"
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: _uuid("rec"))
+    tenant_id: Mapped[str | None] = mapped_column(ForeignKey("tenants.id"), nullable=True, index=True)
     table_id: Mapped[str] = mapped_column(ForeignKey("custom_tables.id"), index=True)
     data: Mapped[dict] = mapped_column(JSON, default=dict)
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
