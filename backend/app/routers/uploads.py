@@ -10,6 +10,7 @@ import hashlib
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from ..auth import audit, get_current_user
@@ -44,16 +45,20 @@ async def upload_file(
     content_hash = hashlib.sha256(data).hexdigest()
     filename = file.filename or "upload"
 
-    # Identical file already imported (and applied)? Skip unless forced.
+    # Identical file already imported (and applied) within the caller's scope?
+    # Skip unless forced. Only a flag is returned: the earlier upload's details
+    # stay behind the scoped history endpoint.
     if not force:
-        prev = (
-            db.query(Upload)
-            .filter(Upload.content_hash == content_hash, Upload.status == "done")
-            .order_by(Upload.created_at.desc())
-            .first()
-        )
-        if prev:
-            return {"duplicate": True, "previous": prev.public(), "message": "This exact file was already imported."}
+        query = db.query(Upload.id).filter(Upload.content_hash == content_hash, Upload.status == "done")
+        vis = visible_center_ids(db, user)
+        if vis is not None:
+            # Older add-mode uploads have no center; only their uploader matches them.
+            query = query.filter(or_(
+                Upload.center_id.in_(vis),
+                and_(Upload.center_id.is_(None), Upload.user_id == user.id),
+            ))
+        if query.first():
+            return {"duplicate": True, "message": "This exact file was already imported."}
 
     # SYNC: build a preview the user can review/edit and then commit.
     if mode == "sync":
@@ -73,7 +78,8 @@ async def upload_file(
                 "mapping": upload.mapping, "rows": preview["rows"]}
 
     # ADD: apply immediately.
-    upload = Upload(user_id=user.id, filename=filename, status="processing", mode="add", content_hash=content_hash)
+    upload = Upload(user_id=user.id, filename=filename, status="processing", mode="add",
+                    content_hash=content_hash, center_id=target_center)
     db.add(upload)
     db.commit()
     db.refresh(upload)
