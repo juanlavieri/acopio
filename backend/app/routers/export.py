@@ -16,12 +16,26 @@ from ..services.expiry import expiry_status, item_expiry_info, today
 
 router = APIRouter(prefix="/api/export", tags=["export"])
 
+# Spreadsheet apps evaluate a cell as a formula when it starts with one of these
+# (some also after leading whitespace, or with the full-width forms).
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+_CONTROL_PREFIXES = ("\t", "\r", "\n")
+
+
+def _safe_cell(value):
+    """Neutralize text that a spreadsheet would run as a formula (CSV injection)."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value.startswith(_CONTROL_PREFIXES) or value.lstrip().startswith(_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
 
 def _csv_response(rows: list[list], header: list[str], filename: str) -> Response:
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(header)
-    w.writerows(rows)
+    w.writerow([_safe_cell(v) for v in header])
+    w.writerows([_safe_cell(v) for v in row] for row in rows)
     return Response(
         content=buf.getvalue(),
         media_type="text/csv",

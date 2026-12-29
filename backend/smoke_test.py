@@ -3,6 +3,7 @@
 Covers the org hierarchy, scoping, normalization, dashboards and the agent.
 Run from the repo root:  python backend/smoke_test.py
 """
+import csv
 import io
 import os
 import sys
@@ -421,5 +422,63 @@ _settings.openai_api_key = None
 
 # --- auth enforced -------------------------------------------------------
 check("auth enforced", c.get("/api/items").status_code == 401)
+
+# --- CSV exports neutralize spreadsheet formulas -------------------------
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def export_rows(path):
+    r = c.get(path, headers=H(country))
+    check(f"export {path}", r.status_code == 200)
+    return list(csv.DictReader(io.StringIO(r.text)))
+
+
+def row_where(rows, column, number):
+    return next((row for row in rows if row[column] and float(row[column]) == number), None)
+
+
+def formula_cells(row, columns):
+    return [f"{col}={row[col]!r}" for col in columns if row[col].startswith(_FORMULA_START)]
+
+
+r = c.post("/api/items", headers=H(vol), json={
+    "name": "=1+88011", "barcode": "=88011+0", "unit": "=88011+1", "min_quantity": 88011,
+})
+check("create item with formula-like fields", r.status_code == 200)
+formula_item = r.json()["item"]["id"]
+r = c.post("/api/movements", headers=H(vol), json={
+    "item_id": formula_item, "type": "in", "quantity": 88011,
+    "party": "=88011+2", "note": "=88011+3", "reason": "=88011+4", "lot_code": "=88011+5",
+    "expiry_date": (date.today() + timedelta(days=15)).isoformat(),
+})
+check("record movement with formula-like fields", r.status_code == 200)
+
+renamed = {88021: "+88021+1", 88031: "-88031+1", 88041: "@88041", 88051: "\t=88051",
+           88061: "\r=88061", 88071: "=1+88071", 88081: "  =1+88081"}
+for anchor, name in renamed.items():
+    r = c.post("/api/items", headers=H(vol), json={"name": f"export item {anchor}", "min_quantity": anchor})
+    r = c.patch(f"/api/items/{r.json()['item']['id']}", headers=H(vol), json={"canonical_name": name})
+    check(f"rename item to {name!r}", r.status_code == 200)
+r = c.post("/api/items", headers=H(vol), json={"name": "Jabón 1-2 kg", "min_quantity": 88091})
+check("create plain item", r.status_code == 200)
+plain_name = r.json()["item"]["canonical_name"]
+
+items_csv = export_rows("/api/export/items.csv")
+moves_csv = export_rows("/api/export/movements.csv")
+expiring_csv = export_rows("/api/export/expiring.csv")
+
+row = row_where(items_csv, "min_quantity", 88011)
+check("items export neutralizes formulas", row and not formula_cells(row, ["item", "barcode", "unit"]))
+check("items export keeps the original text", row["item"] == "'=1+88011" and row["barcode"] == "'=88011+0")
+for anchor, name in renamed.items():
+    row = row_where(items_csv, "min_quantity", anchor)
+    check(f"items export neutralizes {name!r}", row and row["item"] == "'" + name)
+row = row_where(moves_csv, "quantity", 88011)
+check("movements export neutralizes formulas",
+      row and not formula_cells(row, ["item", "unit", "party", "reason", "note", "lot"]))
+row = row_where(expiring_csv, "qty_remaining", 88011)
+check("expiring export neutralizes formulas", row and not formula_cells(row, ["item", "lot"]))
+row = row_where(items_csv, "min_quantity", 88091)
+check("plain text exported unchanged", row and row["item"] == plain_name)
 
 print("\nALL SMOKE TESTS PASSED ✅")
