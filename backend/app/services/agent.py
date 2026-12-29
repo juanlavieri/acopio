@@ -20,12 +20,26 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from datetime import date, datetime
 
-from sqlalchemy import text
+from sqlalchemy import false, or_, select
 from sqlalchemy.orm import Session
 
 from ..auth import audit
-from ..models import Category, CustomField, CustomRecord, CustomTable, Item, Movement, User
+from ..models import (
+    AuditLog,
+    Batch,
+    Category,
+    CustomField,
+    CustomRecord,
+    CustomTable,
+    Item,
+    Movement,
+    Need,
+    Upload,
+    User,
+)
 from ..scope import resolve_target_center, visible_center_ids
 from .inventory import (
     KINDS,
@@ -40,11 +54,21 @@ from .semantic import get_index
 
 MAX_STEPS = 6
 QUERY_ROW_LIMIT = 200
+# SQLite VM steps (in units of 1000) before a sandboxed query is aborted.
+QUERY_STEP_BUDGET = 20_000
 
-# Tables the read-only query tool is allowed to touch (never users/sessions).
-_ALLOWED_TABLES = {
-    "items", "movements", "categories", "audit_logs", "uploads",
-    "custom_fields", "custom_tables", "custom_records",
+# Tables the read-only query tool exposes (never users/sessions), and how each
+# is limited to the caller's scope. The model's SQL only ever runs against a
+# private copy of these rows, so nothing it writes can widen the result.
+_CENTER_SCOPED = {"items": Item, "movements": Movement, "batches": Batch, "needs": Need}
+_USER_SCOPED = {"audit_logs": AuditLog, "uploads": Upload}
+_SHARED = {
+    "categories": Category, "custom_fields": CustomField,
+    "custom_tables": CustomTable, "custom_records": CustomRecord,
+}
+_QUERY_TABLES = {**_CENTER_SCOPED, **_USER_SCOPED, **_SHARED}
+_SANDBOX_ACTIONS = {
+    sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
 }
 _FORBIDDEN_SQL = re.compile(
     r"\b(insert|update|delete|drop|alter|create|attach|pragma|replace|"
@@ -54,7 +78,7 @@ _FORBIDDEN_SQL = re.compile(
 
 
 SCHEMA_DOC = """
-Read-only tables you can query with run_query (SQLite/Postgres compatible SQL):
+Read-only tables you can query with run_query (SQLite SQL; rows are already limited to the user's centers):
 - items(id, canonical_name, description, category_id, unit, quantity, fingerprint, attributes(JSON), created_at)
 - movements(id, item_id, type['in'|'out'|'adjust'], quantity, signed_quantity, balance_after, unit, party, location, note, source, user_id, created_at)
 - categories(id, name, kind['food'|'water'|'medical'|'hygiene'|'shelter'|'clothing'|'tools'|'baby'|'other'], description)
@@ -313,7 +337,7 @@ def _exec_tool(db: Session, user: User, name: str, args: dict, center_id: str | 
             return {"results": out}
 
         if name == "run_query":
-            return _run_query(db, args.get("sql", ""))
+            return _run_query(db, user, args.get("sql", ""))
 
         if name == "record_stock":
             try:
@@ -488,7 +512,62 @@ def _exec_tool(db: Session, user: User, name: str, args: dict, center_id: str | 
         return {"error": str(e)}
 
 
-def _run_query(db: Session, sql: str) -> dict:
+def _scoped_rows(db: Session, user: User, name: str, vis: set[str] | None):
+    table = _QUERY_TABLES[name].__table__
+    stmt = select(table)
+    if vis is not None and name in _CENTER_SCOPED:
+        stmt = stmt.where(table.c.center_id.in_(sorted(vis)) if vis else false())
+    elif vis is not None and name in _USER_SCOPED:
+        # Same rule as the audit and upload listings: rows from people in your centers, or your own.
+        in_scope = select(User.id).where(or_(User.center_id.in_(sorted(vis)), User.id == user.id))
+        stmt = stmt.where(table.c.user_id.in_(in_scope))
+    return db.execute(stmt).all()
+
+
+def _sandbox_value(v):
+    if isinstance(v, (datetime, date)):
+        return v.isoformat()
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, default=str)
+    return v
+
+
+def _sandbox_authorizer(action, *_):
+    return sqlite3.SQLITE_OK if action in _SANDBOX_ACTIONS else sqlite3.SQLITE_DENY
+
+
+def _build_sandbox(db: Session, user: User, low_sql: str) -> sqlite3.Connection:
+    """A private in-memory database holding only the rows ``user`` may see,
+    for the tables the statement mentions."""
+    vis = visible_center_ids(db, user)
+    conn = sqlite3.connect(":memory:")
+    try:
+        for name, model in _QUERY_TABLES.items():
+            if not re.search(rf"\b{name}\b", low_sql):
+                continue
+            cols = [c.name for c in model.__table__.columns]
+            col_list = ", ".join(f'"{c}"' for c in cols)
+            conn.execute(f"CREATE TABLE {name} ({col_list})")
+            conn.executemany(
+                f"INSERT INTO {name} VALUES ({', '.join('?' * len(cols))})",
+                ([_sandbox_value(v) for v in row] for row in _scoped_rows(db, user, name, vis)),
+            )
+        conn.commit()
+    except Exception:
+        conn.close()
+        raise
+    conn.set_authorizer(_sandbox_authorizer)
+    steps = [0]
+
+    def _budget() -> int:
+        steps[0] += 1
+        return 1 if steps[0] > QUERY_STEP_BUDGET else 0
+
+    conn.set_progress_handler(_budget, 1000)
+    return conn
+
+
+def _run_query(db: Session, user: User, sql: str) -> dict:
     sql = (sql or "").strip().rstrip(";").strip()
     if not sql:
         return {"error": "Empty query."}
@@ -505,17 +584,18 @@ def _run_query(db: Session, sql: str) -> dict:
     if not re.search(r"\blimit\b", low):
         sql = f"{sql} LIMIT {QUERY_ROW_LIMIT}"
     try:
-        result = db.execute(text(sql))
-        cols = list(result.keys())
-        rows = [dict(zip(cols, r)) for r in result.fetchmany(QUERY_ROW_LIMIT)]
-        # JSON-safe coercion
-        for row in rows:
-            for k, v in list(row.items()):
-                if hasattr(v, "isoformat"):
-                    row[k] = v.isoformat()
+        conn = _build_sandbox(db, user, low)
+    except Exception as e:
+        return {"error": f"Query failed: {e}"}
+    try:
+        cur = conn.execute(sql)
+        cols = [d[0] for d in cur.description or []]
+        rows = [dict(zip(cols, r)) for r in cur.fetchmany(QUERY_ROW_LIMIT)]
         return {"columns": cols, "rows": rows, "row_count": len(rows)}
     except Exception as e:
         return {"error": f"Query failed: {e}"}
+    finally:
+        conn.close()
 
 
 # --- main loop -----------------------------------------------------------
