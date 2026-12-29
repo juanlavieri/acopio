@@ -20,13 +20,26 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+import time
+from datetime import date, datetime
 
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..auth import audit
-from ..models import Category, CustomField, CustomRecord, CustomTable, Item, Movement, User
-from ..scope import resolve_target_center, visible_center_ids
+from ..models import (
+    Batch,
+    Category,
+    CustomField,
+    CustomRecord,
+    CustomTable,
+    Item,
+    Movement,
+    Need,
+    Upload,
+    User,
+)
+from ..scope import resolve_target_center, scope_query_by_center, visible_center_ids
 from .inventory import (
     KINDS,
     correct_stock,
@@ -40,30 +53,51 @@ from .semantic import get_index
 
 MAX_STEPS = 6
 QUERY_ROW_LIMIT = 200
+QUERY_TIME_LIMIT_S = 5.0
 
-# Tables the read-only query tool is allowed to touch (never users/sessions).
-_ALLOWED_TABLES = {
-    "items", "movements", "categories", "audit_logs", "uploads",
-    "custom_fields", "custom_tables", "custom_records",
+# run_query never touches the application database. Each call copies these
+# columns, limited to the caller's visible centers when ``center_scoped``, into a
+# private in-memory SQLite database and runs the statement there.
+_QUERY_TABLES: dict[str, tuple[type, tuple[str, ...], bool]] = {
+    "items": (Item, (
+        "id", "canonical_name", "description", "center_id", "category_id", "unit", "quantity",
+        "min_quantity", "barcode", "fingerprint", "attributes", "created_at", "updated_at",
+    ), True),
+    "movements": (Movement, (
+        "id", "item_id", "center_id", "type", "quantity", "signed_quantity", "balance_after", "unit",
+        "party", "location", "note", "reason", "expiry_date", "lot_code", "voided", "source", "user_id",
+        "created_at",
+    ), True),
+    "batches": (Batch, (
+        "id", "item_id", "center_id", "lot_code", "expiry_date", "qty_received", "qty_remaining",
+        "party", "created_at",
+    ), True),
+    "needs": (Need, (
+        "id", "center_id", "item_name", "category_kind", "quantity", "fulfilled_quantity", "unit",
+        "priority", "status", "needed_by", "note", "created_at",
+    ), True),
+    "uploads": (Upload, ("id", "center_id", "filename", "rows_detected", "items_created", "created_at"), True),
+    "categories": (Category, ("id", "name", "kind", "description"), False),
+    "custom_fields": (CustomField, ("id", "entity", "key", "label", "type"), False),
+    "custom_tables": (CustomTable, ("id", "name", "label", "schema"), False),
+    "custom_records": (CustomRecord, ("id", "table_id", "data", "created_at"), False),
 }
-_FORBIDDEN_SQL = re.compile(
-    r"\b(insert|update|delete|drop|alter|create|attach|pragma|replace|"
-    r"truncate|grant|vacuum)\b",
-    re.IGNORECASE,
-)
+
+_QUERY_ACTIONS = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
+_QUERY_BLOCKED_FUNCTIONS = {"load_extension", "fts3_tokenizer", "readfile", "writefile", "edit"}
 
 
 SCHEMA_DOC = """
-Read-only tables you can query with run_query (SQLite/Postgres compatible SQL):
-- items(id, canonical_name, description, category_id, unit, quantity, fingerprint, attributes(JSON), created_at)
-- movements(id, item_id, type['in'|'out'|'adjust'], quantity, signed_quantity, balance_after, unit, party, location, note, source, user_id, created_at)
+Read-only tables you can query with run_query (SQLite SQL; only rows from the centers you can see):
+- items(id, canonical_name, description, center_id, category_id, unit, quantity, min_quantity, barcode, fingerprint, attributes(JSON), created_at, updated_at)
+- movements(id, item_id, center_id, type['in'|'out'|'adjust'], quantity, signed_quantity, balance_after, unit, party, location, note, reason, expiry_date, lot_code, voided, source, user_id, created_at)
 - categories(id, name, kind['food'|'water'|'medical'|'hygiene'|'shelter'|'clothing'|'tools'|'baby'|'other'], description)
-- uploads(id, filename, rows_detected, items_created, created_at)
-- audit_logs(id, user_id, action, entity_type, entity_id, created_at)
-- batches(id, item_id, center_id, lot_code, expiry_date, qty_received, qty_remaining) — perishable stock by expiry (FEFO)
-- needs(id, center_id, item_name, quantity, fulfilled_quantity, unit, priority, status, needed_by) — field requests
-- custom_tables(id, name, label, schema) and custom_records(id, table_id, data(JSON))
+- uploads(id, center_id, filename, rows_detected, items_created, created_at)
+- batches(id, item_id, center_id, lot_code, expiry_date, qty_received, qty_remaining, party, created_at) — perishable stock by expiry (FEFO)
+- needs(id, center_id, item_name, category_kind, quantity, fulfilled_quantity, unit, priority, status, needed_by, note, created_at) — field requests
+- custom_fields(id, entity, key, label, type), custom_tables(id, name, label, schema) and custom_records(id, table_id, data(JSON), created_at)
 'quantity' on items is the CURRENT stock. items.min_quantity is the reorder level.
+Dates are ISO-8601 text; read JSON columns with json_extract.
 For flow over time, aggregate movements. For expiry questions, use batches or call check_alerts.
 """.strip()
 
@@ -313,7 +347,7 @@ def _exec_tool(db: Session, user: User, name: str, args: dict, center_id: str | 
             return {"results": out}
 
         if name == "run_query":
-            return _run_query(db, args.get("sql", ""))
+            return _run_query(db, user, args.get("sql", ""))
 
         if name == "record_stock":
             try:
@@ -488,7 +522,43 @@ def _exec_tool(db: Session, user: User, name: str, args: dict, center_id: str | 
         return {"error": str(e)}
 
 
-def _run_query(db: Session, sql: str) -> dict:
+def _sandbox_value(v):
+    if isinstance(v, (datetime, date)):
+        return v.isoformat()
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, default=str)
+    if isinstance(v, bool):
+        return int(v)
+    return v
+
+
+def _load_query_sandbox(db: Session, user: User, sql: str) -> sqlite3.Connection:
+    """Copy the caller's visible rows of the tables ``sql`` names into memory."""
+    vis = visible_center_ids(db, user)
+    conn = sqlite3.connect(":memory:")
+    for table, (model, cols, center_scoped) in _QUERY_TABLES.items():
+        quoted = ", ".join(f'"{c}"' for c in cols)
+        conn.execute(f"CREATE TABLE {table} ({quoted})")
+        if not re.search(rf"\b{table}\b", sql, re.IGNORECASE):
+            continue
+        q = db.query(*(getattr(model, c) for c in cols))
+        if center_scoped:
+            q = scope_query_by_center(q, model, vis)
+        conn.executemany(
+            f"INSERT INTO {table} VALUES ({', '.join('?' for _ in cols)})",
+            ([_sandbox_value(v) for v in row] for row in q.all()),
+        )
+    conn.commit()
+    return conn
+
+
+def _authorize_query(action, arg1, arg2, _db_name, _trigger):
+    if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in _QUERY_BLOCKED_FUNCTIONS:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK if action in _QUERY_ACTIONS else sqlite3.SQLITE_DENY
+
+
+def _run_query(db: Session, user: User, sql: str) -> dict:
     sql = (sql or "").strip().rstrip(";").strip()
     if not sql:
         return {"error": "Empty query."}
@@ -497,25 +567,24 @@ def _run_query(db: Session, sql: str) -> dict:
         return {"error": "Only SELECT statements are allowed."}
     if ";" in sql:
         return {"error": "Multiple statements are not allowed."}
-    if _FORBIDDEN_SQL.search(sql):
-        return {"error": "Only read-only queries are allowed."}
-    if re.search(r"\busers\b|\bsessions\b", low):
-        return {"error": "Access to user/session tables is not allowed."}
-    # Enforce a row cap.
-    if not re.search(r"\blimit\b", low):
-        sql = f"{sql} LIMIT {QUERY_ROW_LIMIT}"
     try:
-        result = db.execute(text(sql))
-        cols = list(result.keys())
-        rows = [dict(zip(cols, r)) for r in result.fetchmany(QUERY_ROW_LIMIT)]
-        # JSON-safe coercion
-        for row in rows:
-            for k, v in list(row.items()):
-                if hasattr(v, "isoformat"):
-                    row[k] = v.isoformat()
+        conn = _load_query_sandbox(db, user, sql)
+    except Exception as e:
+        return {"error": f"Query failed: {e}"}
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+        conn.set_authorizer(_authorize_query)
+        deadline = time.monotonic() + QUERY_TIME_LIMIT_S
+        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
+        cur = conn.execute(sql)
+        cols = [d[0] for d in cur.description or ()]
+        rows = [dict(zip(cols, r)) for r in cur.fetchmany(QUERY_ROW_LIMIT)]
         return {"columns": cols, "rows": rows, "row_count": len(rows)}
     except Exception as e:
         return {"error": f"Query failed: {e}"}
+    finally:
+        conn.close()
 
 
 # --- main loop -----------------------------------------------------------
