@@ -15,9 +15,11 @@ from fastapi.staticfiles import StaticFiles
 from .config import settings
 from .db import init_db
 from .routers import admin, agent, auth, dashboard, export, help, inventory, needs, org, uploads, voice
+from .upload_limits import BODY_LIMITS, BodySizeLimitMiddleware
 
 app = FastAPI(title="Acopio", version="1.0.0")
 
+app.add_middleware(BodySizeLimitMiddleware, limits=BODY_LIMITS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_list or ["*"],

@@ -17,6 +17,12 @@ from ..db import get_db
 from ..models import Upload, User
 from ..scope import resolve_target_center, visible_center_ids
 from ..services.normalize import apply_sync, normalize_upload, preview_sync
+from ..upload_limits import (
+    MAX_SPREADSHEET_BYTES,
+    UploadTooLarge,
+    check_archive,
+    read_upload,
+)
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
 
@@ -30,9 +36,15 @@ async def upload_file(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    data = await file.read()
+    data = await read_upload(file, MAX_SPREADSHEET_BYTES)
     if not data:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Empty file.")
+    try:
+        check_archive(data)
+    except UploadTooLarge as e:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, str(e))
+    except ValueError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"Could not process file: {e}")
     if mode not in {"add", "sync"}:
         mode = "add"
 
