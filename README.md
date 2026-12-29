@@ -106,6 +106,12 @@ classification and dedup in action.
 source .venv/bin/activate && python backend/smoke_test.py
 ```
 
+### Unit tests
+
+```bash
+source .venv/bin/activate && python -m unittest discover -s backend/tests -t backend
+```
+
 ---
 
 ## Deploy (no domain required)
