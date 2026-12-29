@@ -18,6 +18,7 @@ import os
 from sqlalchemy.orm import Session
 
 from ..models import Item
+from ..upload_limits import check_archive
 from .inventory import fingerprint, match_item, record_movement, resolve_or_create_item
 from .llm import llm_for
 
@@ -99,6 +100,7 @@ def _grids_direct(filename: str, data: bytes) -> list[list[list[str]]]:
 
 def extract_tables(filename: str, data: bytes) -> list[list[list[str]]]:
     """Return list of grids (each grid = list of rows, row[0] = header)."""
+    check_archive(data)
     direct = _grids_direct(filename, data)
     lib = _grids_from_librarian(filename, data)
     # Prefer whichever recovered more total rows (direct avoids the 1000-row cap).

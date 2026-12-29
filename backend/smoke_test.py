@@ -5,8 +5,10 @@ Run from the repo root:  python backend/smoke_test.py
 """
 import io
 import os
+import struct
 import sys
 import tempfile
+import zipfile
 from datetime import date, timedelta
 
 _tmp = tempfile.mkdtemp(prefix="acopio_smoke_")
@@ -22,9 +24,12 @@ os.environ["BOOTSTRAP_SUPERADMIN_PASSWORD"] = ""
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 
 from fastapi.testclient import TestClient  # noqa: E402
+from openpyxl import Workbook  # noqa: E402
 
-from app.db import init_db  # noqa: E402
+from app.db import SessionLocal, init_db  # noqa: E402
 from app.main import app  # noqa: E402
+from app.models import Upload  # noqa: E402
+from app.upload_limits import MAX_ARCHIVE_EXPANDED_BYTES, MAX_AUDIO_BYTES, MAX_SPREADSHEET_BYTES  # noqa: E402
 
 init_db()
 c = TestClient(app)
@@ -269,6 +274,72 @@ commit(r.json()["upload"]["id"], r.json()["plan"])
 r = sync_preview(b"Code,Item,Qty\nABC123,Guantes de nitrilo (caja),80\n")
 plan = r.json()["plan"]
 check("barcode preview matches existing item", plan[0]["item_id"] is not None and plan[0]["current"] == 50)
+
+# --- upload size limits ---------------------------------------------------
+def _upload_count():
+    with SessionLocal() as db:
+        return db.query(Upload).count()
+
+
+def _xlsx(sheet_padding=0):
+    """A small workbook whose sheet XML carries ``sheet_padding`` extra bytes."""
+    wb = Workbook()
+    wb.active.append(["name", "quantity"])
+    wb.active.append(["Rice", 2])
+    raw = io.BytesIO()
+    wb.save(raw)
+    src = zipfile.ZipFile(raw)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "xl/worksheets/sheet1.xml" and sheet_padding:
+                data = data.replace(b"</sheetData>", b"</sheetData><!--" + b"A" * sheet_padding + b"-->")
+            z.writestr(name, data)
+    return out.getvalue()
+
+
+def _understate_sheet_size(blob):
+    """Rewrite the zip directory so the sheet claims to be 100 bytes."""
+    data = bytearray(blob)
+    name = b"xl/worksheets/sheet1.xml"
+    pos = data.find(b"PK\x01\x02")
+    while pos >= 0:
+        name_len = struct.unpack("<H", data[pos + 28:pos + 30])[0]
+        if data[pos + 46:pos + 46 + name_len] == name:
+            data[pos + 24:pos + 28] = struct.pack("<I", 100)
+        pos = data.find(b"PK\x01\x02", pos + 4)
+    return bytes(data)
+
+
+def _post_sheet(name, blob, mode="add"):
+    return c.post("/api/uploads", headers=H(vol), data={"mode": mode},
+                  files={"file": (name, io.BytesIO(blob), "application/octet-stream")})
+
+
+r = _post_sheet("small.xlsx", _xlsx())
+check("normal xlsx imports", r.status_code == 200 and r.json()["result"]["rows"] == 1)
+
+before = _upload_count()
+big_csv = b"name,quantity\nRice," + b"1" * MAX_SPREADSHEET_BYTES + b"\n"
+r = c.post("/api/uploads", headers=H(vol), files={"file": ("big.csv", io.BytesIO(big_csv), "text/csv")})
+check("oversized csv refused", r.status_code == 413)
+chunks = iter([b"--x\r\n", b"1" * MAX_SPREADSHEET_BYTES, b"1" * MAX_SPREADSHEET_BYTES])
+r = c.post("/api/uploads", headers={**H(vol), "Content-Type": "multipart/form-data; boundary=x"}, content=chunks)
+check("oversized body without content-length refused", r.status_code == 413)
+
+expanding = _xlsx(MAX_ARCHIVE_EXPANDED_BYTES + 1024)
+check("expanding xlsx is a small upload", len(expanding) < 64 * 1024)
+check("expanding xlsx refused (add)", _post_sheet("stock.xlsx", expanding).status_code == 413)
+check("expanding xlsx refused (sync)", _post_sheet("stock.xlsx", expanding, "sync").status_code == 413)
+check("expanding docx-named zip refused", _post_sheet("notes.docx", expanding).status_code == 413)
+r = _post_sheet("stock.xlsx", _understate_sheet_size(_xlsx(MAX_ARCHIVE_EXPANDED_BYTES * 4)))
+check("xlsx understating its size refused", r.status_code == 413)
+check("refused uploads left no records", _upload_count() == before)
+
+r = c.post("/api/voice/transcribe", headers=H(vol),
+           files={"audio": ("note.webm", io.BytesIO(b"R" * (MAX_AUDIO_BYTES * 2)), "audio/webm")})
+check("oversized voice audio refused", r.status_code == 413)
 
 # --- corrections: set-to-value, void, edit ------------------------------
 r = c.post("/api/movements", headers=H(vol), json={"item_name": "Linterna prueba", "type": "in", "quantity": 60, "unit": "u"})
