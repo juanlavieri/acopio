@@ -376,6 +376,26 @@ check("tenant A cannot see tenant B items", "Cobijas Colombia" not in names_a)
 names_all = [i["canonical_name"] for i in c.get("/api/items", headers=H(sa)).json()["items"]]
 check("super admin sees all tenants' items", "Arroz 1kg" in names_all and "Cobijas Colombia" in names_all)
 
+# Upload dedup is per organization: B importing A's exact file is not flagged
+# and learns nothing about A's earlier import.
+def b_upload(bytes_, name, mode="add"):
+    return c.post("/api/uploads", headers=H(bteam), data={"mode": mode, "center_id": ctr_b},
+                  files={"file": (name, io.BytesIO(bytes_), "text/csv")})
+
+
+r = b_upload(csv_bytes.encode(), "shared.csv")
+check("tenant B add of tenant A's file not flagged duplicate",
+      r.status_code == 200 and "duplicate" not in r.json() and r.json()["result"]["rows"] == 2)
+check("tenant B add response hides tenant A upload", "inv.csv" not in r.text and "Voluntario" not in r.text)
+r = b_upload(b"Producto,Cantidad,Unidad\nAceite vegetal,140,litros\n", "shared-sync.csv", mode="sync")
+check("tenant B sync of tenant A's file gets a preview", r.status_code == 200 and r.json().get("preview") is True)
+check("tenant B sync response hides tenant A upload", "stock.csv" not in r.text and "Voluntario" not in r.text)
+r = b_upload(csv_bytes.encode(), "shared-again.csv")
+check("tenant B re-upload flagged duplicate without details",
+      r.json().get("duplicate") is True and "previous" not in r.json() and "shared.csv" not in r.text)
+r = c.post("/api/uploads", headers=H(vol), files={"file": ("inv.csv", io.BytesIO(csv_bytes.encode()), "text/csv")})
+check("tenant A add re-upload still flagged duplicate", r.json().get("duplicate") is True)
+
 # Country manager B cannot use the tenant-creation endpoint.
 check("country manager cannot create tenants", c.post("/api/org/tenants", headers=H(bteam), json={
     "org_name": "x", "country": "Peru", "manager_name": "y", "manager_email": NEG_EMAIL, "manager_password": "supplies123"}).status_code == 403)
