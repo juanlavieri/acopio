@@ -4,10 +4,12 @@ Covers the org hierarchy, scoping, normalization, dashboards and the agent.
 Run from the repo root:  python backend/smoke_test.py
 """
 import io
+import json
 import os
 import sys
 import tempfile
 from datetime import date, timedelta
+from types import SimpleNamespace
 
 _tmp = tempfile.mkdtemp(prefix="acopio_smoke_")
 os.environ["DATA_DIR"] = _tmp
@@ -417,6 +419,67 @@ check("super admin grants platform key", r.status_code == 200 and r.json()["tena
 check("tenant B AI on via platform grant", ai_enabled(bteam) is True)
 
 check("volunteer cannot set AI key", c.post("/api/org/ai-key", headers=H(vol), json={"api_key": "x"}).status_code == 403)
+
+# --- custom schema is per organization ----------------------------------
+from app.services import llm as _llm  # noqa: E402
+
+
+class _ScriptedLLM:
+    """Runs the tool named in the user's JSON message, then replies."""
+
+    enabled = True
+
+    def chat(self, messages, **_kwargs):
+        if messages[-1]["role"] == "tool":
+            return SimpleNamespace(content="ok", tool_calls=None)
+        spec = json.loads(messages[-1]["content"])
+        fn = SimpleNamespace(name=spec.pop("tool"), arguments=json.dumps(spec))
+        return SimpleNamespace(content="", tool_calls=[SimpleNamespace(id="call_1", function=fn)])
+
+
+_llm._cache[_settings.openai_api_key] = _ScriptedLLM()
+
+
+def ask(tok, **spec):
+    r = c.post("/api/agent/chat", headers=H(tok), json={"message": json.dumps(spec)})
+    return r.json()["actions"][0]["result"]
+
+
+def records(tok, table):
+    return c.get(f"/api/schema/tables/{table}/records", headers=H(tok))
+
+
+ask(vol, tool="create_table", name="Beneficiarios", columns=[{"label": "Nombre"}])
+ask(vol, tool="add_record", table_name="Beneficiarios", data={"nombre": "Familia Perez"})
+ask(vol, tool="add_field", label="Codigo familiar")
+check("org A reads its custom records", "Familia Perez" in records(country, "beneficiarios").text)
+check("org A lists its custom field", any(f["key"] == "codigo_familiar" for f in
+                                          c.get("/api/schema/fields", headers=H(vol)).json()["fields"]))
+
+check("org B cannot list org A tables", "beneficiarios" not in c.get("/api/schema/tables", headers=H(bteam)).text)
+check("org B cannot list org A fields", "codigo_familiar" not in c.get("/api/schema/fields", headers=H(bteam)).text)
+check("org B cannot read org A records", records(bteam, "beneficiarios").status_code == 404)
+
+r = ask(bteam, tool="add_record", table_name="Beneficiarios", data={"nombre": "Fila de B"})
+check("assistant cannot add to another org's table", r["ok"] is False)
+r = ask(bteam, tool="run_query", sql="SELECT data FROM custom_records")
+check("assistant SQL cannot read custom records", "error" in r and "Familia Perez" not in json.dumps(r))
+
+r = ask(bteam, tool="create_table", name="Beneficiarios", columns=[{"label": "Nombre"}])
+check("org B can reuse the table name", r["ok"] is True)
+ask(bteam, tool="add_record", table_name="Beneficiarios", data={"nombre": "Fila de B"})
+ask(bteam, tool="add_field", label="Codigo familiar", type="number")
+check("org A rows unchanged", [x["data"] for x in records(vol, "beneficiarios").json()["records"]]
+      == [{"nombre": "Familia Perez"}])
+check("org B sees only its rows", [x["data"] for x in records(bteam, "beneficiarios").json()["records"]]
+      == [{"nombre": "Fila de B"}])
+check("org A field unchanged", [f["type"] for f in c.get("/api/schema/fields", headers=H(vol)).json()["fields"]
+                                if f["key"] == "codigo_familiar"] == ["text"])
+check("super admin sees both orgs' tables",
+      [t["name"] for t in c.get("/api/schema/tables", headers=H(sa)).json()["tables"]].count("beneficiarios") == 2)
+check("schema endpoints require auth", c.get("/api/schema/tables").status_code == 401)
+
+_llm._cache.clear()
 _settings.openai_api_key = None
 
 # --- auth enforced -------------------------------------------------------

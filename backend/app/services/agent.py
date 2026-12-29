@@ -22,11 +22,12 @@ import json
 import re
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..auth import audit
 from ..models import Category, CustomField, CustomRecord, CustomTable, Item, Movement, User
-from ..scope import resolve_target_center, visible_center_ids
+from ..scope import SUPER_ADMIN, resolve_target_center, scope_query_by_tenant, visible_center_ids
 from .inventory import (
     KINDS,
     correct_stock,
@@ -44,12 +45,14 @@ QUERY_ROW_LIMIT = 200
 # Tables the read-only query tool is allowed to touch (never users/sessions).
 _ALLOWED_TABLES = {
     "items", "movements", "categories", "audit_logs", "uploads",
-    "custom_fields", "custom_tables", "custom_records",
 }
 _FORBIDDEN_SQL = re.compile(
     r"\b(insert|update|delete|drop|alter|create|attach|pragma|replace|"
     r"truncate|grant|vacuum)\b",
     re.IGNORECASE,
+)
+_CUSTOM_SCHEMA_SQL = re.compile(
+    r"custom_(fields|tables|records)|u&['\"]|_to_xml|\bts_(stat|rewrite)\b|\bdblink|\bpg_stat",
 )
 
 
@@ -62,7 +65,7 @@ Read-only tables you can query with run_query (SQLite/Postgres compatible SQL):
 - audit_logs(id, user_id, action, entity_type, entity_id, created_at)
 - batches(id, item_id, center_id, lot_code, expiry_date, qty_received, qty_remaining) — perishable stock by expiry (FEFO)
 - needs(id, center_id, item_name, quantity, fulfilled_quantity, unit, priority, status, needed_by) — field requests
-- custom_tables(id, name, label, schema) and custom_records(id, table_id, data(JSON))
+Custom tables and their records are NOT queryable with run_query.
 'quantity' on items is the CURRENT stock. items.min_quantity is the reorder level.
 For flow over time, aggregate movements. For expiry questions, use batches or call check_alerts.
 """.strip()
@@ -443,36 +446,53 @@ def _exec_tool(db: Session, user: User, name: str, args: dict, center_id: str | 
             )
             return {"ok": True, "created": created, "item_id": item.id, "name": item.canonical_name}
 
+        if name in {"add_field", "create_table", "add_record"}:
+            if user.role != SUPER_ADMIN and not user.tenant_id:
+                return {"ok": False, "error": "Your account is not linked to an organization."}
+            # Schema writes only ever touch the caller's own organization,
+            # including for the super admin (whose own rows have no tenant).
+            tenant_id = user.tenant_id
+
         if name == "add_field":
             key = _slug(args["label"])
-            existing = db.query(CustomField).filter_by(entity="item", key=key).first()
+            existing = db.query(CustomField).filter_by(tenant_id=tenant_id, entity="item", key=key).first()
             if existing:
                 return {"ok": True, "already_exists": True, "key": key}
-            fld = CustomField(entity="item", key=key, label=args["label"],
+            fld = CustomField(tenant_id=tenant_id, entity="item", key=key, label=args["label"],
                               type=args.get("type", "text"), created_by=user.id)
             db.add(fld)
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                return {"ok": False, "error": "A field with that name already exists."}
             audit(db, user, "schema.add_field", "custom_field", fld.id, {"label": args["label"]})
             return {"ok": True, "key": key, "label": args["label"]}
 
         if name == "create_table":
             tname = _slug(args["name"])
-            if db.query(CustomTable).filter_by(name=tname).first():
+            if db.query(CustomTable).filter_by(tenant_id=tenant_id, name=tname).first():
                 return {"ok": False, "error": "A table with that name already exists."}
             schema = [{"key": _slug(c["label"]), "label": c["label"], "type": c.get("type", "text")}
                       for c in args.get("columns", [])]
-            tbl = CustomTable(name=tname, label=args["name"], schema=schema, created_by=user.id)
+            tbl = CustomTable(tenant_id=tenant_id, name=tname, label=args["name"], schema=schema,
+                              created_by=user.id)
             db.add(tbl)
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                return {"ok": False, "error": "A table with that name already exists."}
             audit(db, user, "schema.create_table", "custom_table", tbl.id, {"name": tname})
             return {"ok": True, "table": tname, "columns": [c["key"] for c in schema]}
 
         if name == "add_record":
             tname = _slug(args["table_name"])
-            tbl = db.query(CustomTable).filter_by(name=tname).first()
+            tbl = db.query(CustomTable).filter_by(tenant_id=tenant_id, name=tname).first()
             if not tbl:
                 return {"ok": False, "error": "Table not found. Create it first with create_table."}
-            rec = CustomRecord(table_id=tbl.id, data=args.get("data", {}), created_by=user.id)
+            rec = CustomRecord(tenant_id=tbl.tenant_id, table_id=tbl.id, data=args.get("data", {}),
+                               created_by=user.id)
             db.add(rec)
             db.commit()
             audit(db, user, "record.create", "custom_record", rec.id, {"table": tname})
@@ -501,6 +521,11 @@ def _run_query(db: Session, sql: str) -> dict:
         return {"error": "Only read-only queries are allowed."}
     if re.search(r"\busers\b|\bsessions\b", low):
         return {"error": "Access to user/session tables is not allowed."}
+    # Raw SQL cannot be limited to the caller's organization, so custom tables
+    # stay unreachable, including via escaped identifiers, catalog statistics
+    # and Postgres functions that run a query given as a string.
+    if _CUSTOM_SCHEMA_SQL.search(low):
+        return {"error": "Access to custom tables is not allowed."}
     # Enforce a row cap.
     if not re.search(r"\blimit\b", low):
         sql = f"{sql} LIMIT {QUERY_ROW_LIMIT}"
@@ -525,8 +550,8 @@ def _system_prompt(user: User, db: Session, center_id: str | None) -> str:
 
     _help_block = help_for_agent()
 
-    tables = db.query(CustomTable).all()
-    fields = db.query(CustomField).filter_by(entity="item").all()
+    tables = scope_query_by_tenant(db.query(CustomTable), CustomTable, user).all()
+    fields = scope_query_by_tenant(db.query(CustomField), CustomField, user).filter_by(entity="item").all()
     extra = ""
     if fields:
         extra += "\nCustom item fields: " + ", ".join(f"{f.key} ({f.label})" for f in fields)
