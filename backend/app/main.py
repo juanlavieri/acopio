@@ -63,6 +63,26 @@ app.include_router(voice.router)
 # --- static SPA ----------------------------------------------------------
 _DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
+
+def _dist_file(full_path: str) -> Path | None:
+    """Return the real path of a file inside frontend/dist, or None.
+
+    The URL path may carry dot segments (literal or percent-decoded), a leading
+    slash, or point at a symlink, so the joined path is fully resolved and must
+    still sit under the resolved dist root before it is served.
+    """
+    if not full_path:
+        return None
+    root = _DIST.resolve()
+    try:
+        candidate = (root / full_path).resolve()
+    except (OSError, ValueError):
+        return None
+    if not candidate.is_relative_to(root) or not candidate.is_file():
+        return None
+    return candidate
+
+
 if _DIST.exists():
     app.mount("/assets", StaticFiles(directory=_DIST / "assets"), name="assets")
 
@@ -71,8 +91,8 @@ if _DIST.exists():
         # Never swallow API/health routes.
         if full_path.startswith("api/") or full_path == "healthz":
             return JSONResponse({"detail": "Not found"}, status_code=404)
-        candidate = _DIST / full_path
-        if full_path and candidate.is_file():
+        candidate = _dist_file(full_path)
+        if candidate is not None:
             return FileResponse(candidate)
         return FileResponse(_DIST / "index.html")
 else:
